@@ -14,6 +14,9 @@ namespace guikit {
 
 namespace {
 
+using detail::Node;
+using detail::NodeType;
+
 struct AttitudeViewState {
     keel::f32 fovPitchDeg{50.0f};
     bool initialized{false};

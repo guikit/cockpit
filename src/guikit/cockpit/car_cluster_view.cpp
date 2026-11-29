@@ -1,6 +1,7 @@
 #include "guikit/cockpit/car_cluster_view.hpp"
 #include "guikit/context.hpp"
 #include "guikit/core/control.hpp"
+#include "guikit/core/node.hpp"
 #include "keel/core.h"
 #include "keel/format.h"
 #include "keel/math.h"
@@ -9,6 +10,9 @@
 namespace guikit {
 
 namespace {
+
+using detail::Node;
+using detail::NodeType;
 
 constexpr keel::f32 kKmhToMph = 0.62137119f;
 constexpr keel::f32 kBarToPsi = 14.5037738f;
