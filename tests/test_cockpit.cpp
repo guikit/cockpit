@@ -210,9 +210,9 @@ void TestCarClusterViewWidgetWorkflow() {
 
     // Frame 5: Click inside Center MFD cycles centerMfdPtr (AdasLaneRadar -> TpmsChassis)
     ui.OnMouseMove(resp.centerMfdRect.Center());
-    ui.OnMouseDown(1);
+    ui.OnMouseDown(guikit::MouseButton::Left);
     renderFrame();
-    ui.OnMouseUp(1);
+    ui.OnMouseUp(guikit::MouseButton::Left);
     renderFrame();
     CHECK(centerMfd == ClusterCenterMfd::TpmsChassis);
 
