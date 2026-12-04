@@ -8,6 +8,8 @@ Avionics Primary Flight Display (`AttitudeView`) and Automotive Digital Instrume
 
 [PVS-Studio](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - static code analyzer for Enterprise (C, C++, C#, Go, and Java) and Web (JS and TS) development.
 
+## Screenshots
+
 | **Avionics Primary Flight Display (`AttitudeView`)** | **Automotive Cockpit & ADAS (`CarClusterView`)** |
 | :---: | :---: |
 | ![Attitude PFD](docs/screenshots/attitude_pfd.png) | ![Car Cluster](docs/screenshots/car_cluster.png) |
