@@ -1471,7 +1471,7 @@ AttitudeViewResponse AttitudeView::Run(
     node->text = "AttitudeView";
     node->SetPayload(payload);
 
-    node->visualHash = detail::HashArgs(
+    node->visualHash = keel::hash_args(
         opts.background,
         opts.border,
         keel::as<keel::u8>(opts.displayMode),

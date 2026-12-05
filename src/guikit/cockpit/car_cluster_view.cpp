@@ -1584,7 +1584,7 @@ CarClusterViewResponse CarClusterView::Run(
         (payload->opts.telltales.blinkPhaseOn         ? (1u << 14) : 0u)
     );
 
-    node->visualHash = detail::HashArgs(
+    node->visualHash = keel::hash_args(
         keel::as<keel::u8>(payload->opts.layoutMode),
         keel::as<keel::u8>(payload->opts.powertrain),
         keel::as<keel::u8>(payload->opts.driveTheme),
