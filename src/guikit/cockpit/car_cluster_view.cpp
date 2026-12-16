@@ -205,28 +205,28 @@ void FormatGearText(GearSelector sel, keel::i32 gear, char outMode[4], char outG
     const keel::i32 clampedGear = keel::clamp(gear, 1, 8);
     switch (sel) {
         case GearSelector::Park:
-            (void)keel::format_buf(outMode, 4, "P");
-            (void)keel::format_buf(outGear, 8, "PARK");
+            keel::discard(keel::format_buf(outMode, 4, "P"));
+            keel::discard(keel::format_buf(outGear, 8, "PARK"));
             break;
         case GearSelector::Reverse:
-            (void)keel::format_buf(outMode, 4, "R");
-            (void)keel::format_buf(outGear, 8, "REV");
+            keel::discard(keel::format_buf(outMode, 4, "R"));
+            keel::discard(keel::format_buf(outGear, 8, "REV"));
             break;
         case GearSelector::Neutral:
-            (void)keel::format_buf(outMode, 4, "N");
-            (void)keel::format_buf(outGear, 8, "NEUT");
+            keel::discard(keel::format_buf(outMode, 4, "N"));
+            keel::discard(keel::format_buf(outGear, 8, "NEUT"));
             break;
         case GearSelector::Drive:
-            (void)keel::format_buf(outMode, 4, "D");
-            (void)keel::format_buf(outGear, 8, "D%d", clampedGear);
+            keel::discard(keel::format_buf(outMode, 4, "D"));
+            keel::discard(keel::format_buf(outGear, 8, "D%d", clampedGear));
             break;
         case GearSelector::Sport:
-            (void)keel::format_buf(outMode, 4, "S");
-            (void)keel::format_buf(outGear, 8, "S%d", clampedGear);
+            keel::discard(keel::format_buf(outMode, 4, "S"));
+            keel::discard(keel::format_buf(outGear, 8, "S%d", clampedGear));
             break;
         case GearSelector::Manual:
-            (void)keel::format_buf(outMode, 4, "M");
-            (void)keel::format_buf(outGear, 8, "M%d", clampedGear);
+            keel::discard(keel::format_buf(outMode, 4, "M"));
+            keel::discard(keel::format_buf(outGear, 8, "M%d", clampedGear));
             break;
     }
 }
