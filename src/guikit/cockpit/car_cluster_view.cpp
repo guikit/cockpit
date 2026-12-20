@@ -1465,7 +1465,7 @@ Vec2 CarClusterView::Measure(
 CarClusterViewResponse CarClusterView::Run(
     Context& ctx,
     const CarClusterViewOptions& opts,
-    keel::SourceLocation loc
+    keel::CallSite loc
 ) {
 
     const Id id = ctx.MakeChildId(loc);

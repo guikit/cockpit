@@ -1393,7 +1393,7 @@ Vec2 AttitudeView::Measure(
 AttitudeViewResponse AttitudeView::Run(
     Context& ctx,
     const AttitudeViewOptions& opts,
-    keel::SourceLocation loc
+    keel::CallSite loc
 ) {
 
     const Id id = ctx.MakeChildId(loc);

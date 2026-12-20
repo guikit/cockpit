@@ -168,7 +168,7 @@ public:
     static CarClusterViewResponse Run(
         Context& ctx,
         const CarClusterViewOptions& opts = {},
-        keel::SourceLocation loc = keel::SourceLocation::current()
+        keel::CallSite loc = keel::CallSite::current()
     );
 
     [[nodiscard]] static Vec2 Measure(

@@ -14,7 +14,7 @@ namespace guikit::cockpit {
 inline AttitudeViewResponse AttitudeView(
     Context& ui,
     const AttitudeViewOptions& opts = {},
-    keel::SourceLocation loc = keel::SourceLocation::current()
+    keel::CallSite loc = keel::CallSite::current()
 ) {
     WidgetExecGuard guard(ui);
     return guikit::AttitudeView::Run(ui, opts, loc);
@@ -24,7 +24,7 @@ inline AttitudeViewResponse AttitudeView(
 inline CarClusterViewResponse CarClusterView(
     Context& ui,
     const CarClusterViewOptions& opts = {},
-    keel::SourceLocation loc = keel::SourceLocation::current()
+    keel::CallSite loc = keel::CallSite::current()
 ) {
     WidgetExecGuard guard(ui);
     return guikit::CarClusterView::Run(ui, opts, loc);

@@ -142,7 +142,7 @@ public:
     static AttitudeViewResponse Run(
         Context& ctx,
         const AttitudeViewOptions& opts = {},
-        keel::SourceLocation loc = keel::SourceLocation::current()
+        keel::CallSite loc = keel::CallSite::current()
     );
 
     [[nodiscard]] static Vec2 Measure(
