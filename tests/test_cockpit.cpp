@@ -3,6 +3,10 @@
 #if defined(GUIKIT_HAS_BACKEND_THORVG) && GUIKIT_HAS_BACKEND_THORVG
 #include "guikit/backend/thor_canvas.hpp"
 #endif
+#if defined(GUIKIT_COCKPIT_TEST_HAS_SW) && GUIKIT_COCKPIT_TEST_HAS_SW
+#include "guikit/sw.hpp"
+#endif
+#include "keel/hash_map.h"
 #include "keel/keel.h"
 #include "keel/math.h"
 
@@ -232,10 +236,186 @@ void TestCarClusterViewWidgetWorkflow() {
     CHECK(resp.layoutMode == ClusterLayoutMode::ModernWide);
 }
 
+void TestCockpitRetainedLayerCaching() {
+    struct SpyRetainedCanvas final : public NullCanvas, public IRetainedLayerCanvas {
+        struct Entry {
+            keel::u64 stateHash{0u};
+            keel::u32 w{0u};
+            keel::u32 h{0u};
+        };
+        keel::HashMap<keel::u64, Entry> cache;
+        keel::u32 bakeCount{0u};
+        keel::u32 drawCachedCount{0u};
+
+        IRetainedLayerCanvas* QueryRetainedLayerCanvas() noexcept override { return this; }
+        const IRetainedLayerCanvas* QueryRetainedLayerCanvas() const noexcept override { return this; }
+
+        bool IsCachedLayerValid(keel::u64 layerKey, keel::u64 stateHash, Vec2 logicalSize, keel::f32 scale) const noexcept override {
+            const auto* e = cache.get(layerKey);
+            if (!e) return false;
+            const keel::u32 pw = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(logicalSize.x * scale)));
+            const keel::u32 ph = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(logicalSize.y * scale)));
+            return e->stateHash == stateHash && e->w == pw && e->h == ph;
+        }
+        bool DrawCachedLayer(keel::u64 layerKey, keel::u64 stateHash, Rect destRect) override {
+            const auto* e = cache.get(layerKey);
+            if (!e || e->stateHash != stateHash) return false;
+            const keel::u32 pw = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(destRect.w * GetScale())));
+            const keel::u32 ph = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(destRect.h * GetScale())));
+            if (e->w != pw || e->h != ph) return false;
+            ++drawCachedCount;
+            return true;
+        }
+        bool BakeCachedLayer(keel::u64 layerKey, keel::u64 stateHash, Vec2 logicalSize, const DrawList& /*localCommands*/) override {
+            Entry e{};
+            e.stateHash = stateHash;
+            e.w = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(logicalSize.x * GetScale())));
+            e.h = keel::as<keel::u32>(keel::max(1, keel::ceil_i32(logicalSize.y * GetScale())));
+            cache.put(layerKey, e);
+            ++bakeCount;
+            return true;
+        }
+        void InvalidateCachedLayer(keel::u64 layerKey) noexcept override {
+            cache.remove(layerKey);
+        }
+    };
+
+    // 1. CarClusterView static dial/telltale/trip caching
+    {
+        Context ui;
+        SpyRetainedCanvas spy;
+        auto drawCluster = [&](keel::f32 speed, keel::f32 rpm, keel::f32 temp, keel::f32 fuel) {
+            ui.BeginFrame({960.0f, 520.0f});
+            if (auto col = guikit::Column(ui, {.width = SizeMode::Stretch, .height = SizeMode::Stretch})) {
+                keel::discard(guikit::cockpit::CarClusterView(ui, {
+                    .layoutMode = ClusterLayoutMode::DualDial,
+                    .powertrain = PowertrainMode::IceTurbo,
+                    .speedKmh = speed,
+                    .rpm = rpm,
+                    .currentGear = 4,
+                    .fuelOrSocPct = fuel,
+                    .coolantOrBattTempC = temp,
+                    .height = SizeMode::Stretch
+                }));
+            }
+            ui.EndFrame(spy);
+        };
+        drawCluster(102.0f, 3200.0f, 88.0f, 70.0f);
+        drawCluster(102.0f, 3200.0f, 88.0f, 70.0f);
+        const keel::u32 bakesAfterInit = spy.bakeCount;
+        const keel::u32 drawsAfterInit = spy.drawCachedCount;
+        CHECK(bakesAfterInit >= 4u);
+        CHECK(drawsAfterInit >= 4u);
+
+        // Dynamic change within the same 10 km/h speedometer tick step -> 0 new bakes
+        drawCluster(105.0f, 3650.0f, 91.0f, 68.5f);
+        CHECK(spy.bakeCount == bakesAfterInit);
+        CHECK(spy.drawCachedCount >= drawsAfterInit + 4u);
+    }
+
+    // 2. AttitudeView static FMA / VSI / header-footer / ADI overlay caching
+    {
+        Context ui;
+        SpyRetainedCanvas spy;
+        auto drawPfd = [&](keel::f32 roll, keel::f32 pitch, keel::f32 hdg, keel::f32 ias, keel::f32 alt, keel::f32 vsi, keel::f32 loc, keel::f32 gs) {
+            ui.BeginFrame({900.0f, 600.0f});
+            if (auto col = guikit::Column(ui, {.width = SizeMode::Stretch, .height = SizeMode::Stretch})) {
+                keel::discard(guikit::cockpit::AttitudeView(ui, {
+                    .displayMode = AttitudeDisplayMode::FullPFD,
+                    .referenceMode = HorizonReferenceMode::WesternMovingHorizon,
+                    .rollDeg = roll,
+                    .pitchDeg = pitch,
+                    .headingDeg = hdg,
+                    .airspeedKnots = ias,
+                    .machNumber = 0.78f,
+                    .altitudeFeet = alt,
+                    .verticalSpeedFpm = vsi,
+                    .targetAirspeedBug = 250.0f,
+                    .targetAltitudeBug = 18000.0f,
+                    .showIlsDiamonds = true,
+                    .locDeviationDots = loc,
+                    .gsDeviationDots = gs,
+                    .height = SizeMode::Stretch
+                }));
+            }
+            ui.EndFrame(spy);
+        };
+        drawPfd(10.0f, 5.0f, 120.0f, 250.0f, 18500.0f, 500.0f, 0.2f, -0.1f);
+        drawPfd(10.0f, 5.0f, 120.0f, 250.0f, 18500.0f, 500.0f, 0.2f, -0.1f);
+        const keel::u32 bakesAfterInit = spy.bakeCount;
+        const keel::u32 drawsAfterInit = spy.drawCachedCount;
+        CHECK(bakesAfterInit >= 5u);
+        CHECK(drawsAfterInit >= 5u);
+
+        drawPfd(24.0f, 9.5f, 145.0f, 268.0f, 18620.0f, 1100.0f, 0.8f, 0.4f);
+        CHECK(spy.bakeCount == bakesAfterInit);
+        CHECK(spy.drawCachedCount >= drawsAfterInit + 5u);
+    }
+
+    // 2b. Fractional HiDPI (1.35x) physical-pixel snapping cache-hit test
+    {
+        Context ui;
+        SpyRetainedCanvas spy;
+        spy.SetScale(1.35f);
+        auto drawClusterScaled = [&](keel::f32 rpm) {
+            ui.BeginFrame({960.0f, 520.0f}, 1.35f);
+            if (auto col = guikit::Column(ui, {.width = SizeMode::Stretch, .height = SizeMode::Stretch})) {
+                keel::discard(guikit::cockpit::CarClusterView(ui, {
+                    .layoutMode = ClusterLayoutMode::DualDial,
+                    .powertrain = PowertrainMode::IceTurbo,
+                    .speedKmh = 102.0f,
+                    .rpm = rpm,
+                    .currentGear = 4,
+                    .height = SizeMode::Stretch
+                }));
+            }
+            ui.EndFrame(spy);
+        };
+        drawClusterScaled(3200.0f);
+        drawClusterScaled(3200.0f);
+        const keel::u32 bakesAfterInit = spy.bakeCount;
+        const keel::u32 drawsAfterInit = spy.drawCachedCount;
+        CHECK(bakesAfterInit >= 4u);
+        drawClusterScaled(3550.0f);
+        CHECK(spy.bakeCount == bakesAfterInit);
+        CHECK(spy.drawCachedCount >= drawsAfterInit + 4u);
+    }
+
+#if defined(GUIKIT_COCKPIT_TEST_HAS_SW) && GUIKIT_COCKPIT_TEST_HAS_SW
+    // 3. SwCanvas real pixel render smoke + cache hit
+    {
+        Context ui;
+        guikit::sw::SwCanvas sw(false);
+        const keel::u32 w = 960u, h = 520u;
+        keel::Array<keel::u32> px(keel::as<keel::usize>(w) * h, 0u);
+        sw.SetTarget(px.data(), w, h, w);
+        auto draw = [&](keel::f32 rpm) {
+            ui.BeginFrame({960.0f, 520.0f});
+            if (auto col = guikit::Column(ui, {.width = SizeMode::Stretch, .height = SizeMode::Stretch})) {
+                keel::discard(guikit::cockpit::CarClusterView(ui, {
+                    .speedKmh = 102.0f,
+                    .rpm = rpm,
+                    .height = SizeMode::Stretch
+                }));
+            }
+            ui.EndFrame(sw);
+        };
+        draw(3000.0f);
+        draw(3400.0f);
+        keel::usize nonZero = 0u;
+        for (keel::u32 p : px) {
+            if (p != 0u) ++nonZero;
+        }
+        CHECK(nonZero > 100000u);
+    }
+#endif
+}
+
 int main() {
     keel::println("[RUN] Testing GuiKit Cockpit module...");
     TestAttitudeViewWidgetWorkflow();
     TestCarClusterViewWidgetWorkflow();
+    TestCockpitRetainedLayerCaching();
     if (g_failures == 0) {
         keel::println("[PASS] All GuiKit Cockpit tests passed successfully!");
         return 0;

@@ -2,6 +2,7 @@
 #include "guikit/context.hpp"
 #include "guikit/engine/control.hpp"
 #include "guikit/engine/node.hpp"
+#include "guikit/graphics/draw_list.hpp"
 #include "keel/core.h"
 #include "keel/format.h"
 #include "keel/math.h"
@@ -131,6 +132,87 @@ struct ClusterPalette {
 
 [[nodiscard]] const char* TempUnitLabel(SpeedUnit unit) noexcept {
     return (unit == SpeedUnit::Mph) ? "F" : "C";
+}
+
+template <typename Fn>
+void DrawOrBakeCachedLayer(
+    ICanvas& canvas,
+    keel::u64 layerKey,
+    keel::u64 stateHash,
+    Rect destRect,
+    Color opaquePrefill,
+    Fn&& drawLocalFn
+) noexcept {
+    if (destRect.w < 8.0f || destRect.h < 8.0f) {
+        drawLocalFn(canvas, destRect);
+        return;
+    }
+    IRetainedLayerCanvas* retained = canvas.QueryRetainedLayerCanvas();
+    if (retained != nullptr) {
+        const auto pt = canvas.GetPixelTransform();
+        const keel::f32 effScale = keel::max(0.25f, (pt.scale > 0.0f) ? pt.scale : canvas.GetScale());
+        const keel::i32 x0Px = keel::round_i32(destRect.x * effScale);
+        const keel::i32 y0Px = keel::round_i32(destRect.y * effScale);
+        const keel::i32 x1Px = keel::round_i32(destRect.Right() * effScale);
+        const keel::i32 y1Px = keel::round_i32(destRect.Bottom() * effScale);
+        const keel::u32 wPx = keel::as<keel::u32>(keel::max(1, x1Px - x0Px));
+        const keel::u32 hPx = keel::as<keel::u32>(keel::max(1, y1Px - y0Px));
+        const Vec2 snappedSizeDp{
+            (keel::as<keel::f32>(wPx) - 1e-3f) / effScale,
+            (keel::as<keel::f32>(hPx) - 1e-3f) / effScale
+        };
+        const Rect snappedDest(
+            keel::as<keel::f32>(x0Px) / effScale,
+            keel::as<keel::f32>(y0Px) / effScale,
+            snappedSizeDp.x,
+            snappedSizeDp.y
+        );
+        const keel::u64 snappedHash = keel::hash_args(stateHash, wPx, hPx);
+        if (retained->DrawCachedLayer(layerKey, snappedHash, snappedDest)) {
+            return;
+        }
+        thread_local DrawList s_bakeList;
+        s_bakeList.Reset();
+        DrawListRecorder rec(s_bakeList, &canvas);
+        rec.Begin(wPx, hPx, effScale);
+        const Rect localRect(0.0f, 0.0f, snappedSizeDp.x, snappedSizeDp.y);
+        if (opaquePrefill.a == 255u) {
+            rec.DrawRect(localRect, opaquePrefill);
+        }
+        drawLocalFn(rec, localRect);
+        rec.End();
+        if (!rec.HadPartialFlush() &&
+            retained->BakeCachedLayer(layerKey, snappedHash, snappedSizeDp, s_bakeList) &&
+            retained->DrawCachedLayer(layerKey, snappedHash, snappedDest)) {
+            return;
+        }
+    }
+    drawLocalFn(canvas, destRect);
+}
+
+[[nodiscard]] keel::f32 EffectiveCanvasScale(const ICanvas& canvas) noexcept {
+    const auto pt = canvas.GetPixelTransform();
+    return keel::max(0.25f, (pt.scale > 0.0f) ? pt.scale : canvas.GetScale());
+}
+
+[[nodiscard]] keel::u16 ComputeClusterTelltaleMask(const CarClusterViewOptions& opts) noexcept {
+    return keel::as<keel::u16>(
+        (opts.telltales.leftTurn             ? (1u << 0)  : 0u) |
+        (opts.telltales.rightTurn            ? (1u << 1)  : 0u) |
+        (opts.telltales.hazard               ? (1u << 2)  : 0u) |
+        (opts.telltales.lowBeam              ? (1u << 3)  : 0u) |
+        (opts.telltales.highBeam             ? (1u << 4)  : 0u) |
+        (opts.telltales.fogLight             ? (1u << 5)  : 0u) |
+        (opts.telltales.seatbeltWarning      ? (1u << 6)  : 0u) |
+        (opts.telltales.parkBrake            ? (1u << 7)  : 0u) |
+        (opts.telltales.absWarning           ? (1u << 8)  : 0u) |
+        (opts.telltales.escActive            ? (1u << 9)  : 0u) |
+        (opts.telltales.tpmsWarning          ? (1u << 10) : 0u) |
+        (opts.telltales.batteryOrEngineAlert ? (1u << 11) : 0u) |
+        (opts.telltales.adasCruiseActive     ? (1u << 12) : 0u) |
+        (opts.telltales.laneKeepActive       ? (1u << 13) : 0u) |
+        (opts.telltales.blinkPhaseOn         ? (1u << 14) : 0u)
+    );
 }
 
 void DrawCircleRing(
@@ -408,15 +490,13 @@ void RenderSpeedometerDial(
     const Rect& dialBox,
     const CarClusterViewOptions& opts,
     const ClusterPalette& pal,
-    keel::f32 s
+    keel::f32 s,
+    keel::u64 widgetKey,
+    Color binnacleBg
 ) noexcept {
     const Vec2 center = dialBox.Center();
     const keel::f32 radius = keel::min(dialBox.w, dialBox.h) * 0.47f;
     if (radius < 45.0f) return;
-
-    // Outer metallic ring & recessed dial face
-    DrawCircleRing(canvas, center, radius, pal.dialBg, pal.dialRim, 2.0f * s);
-    DrawCircleRing(canvas, center, radius * 0.93f, pal.dialInnerBg, pal.cardBorder, 1.0f * s);
 
     // Scale parameters: 135 deg (7:30) to 405 deg (4:30) -> 270 deg sweep
     constexpr keel::f32 kStartDeg = 135.0f;
@@ -425,10 +505,70 @@ void RenderSpeedometerDial(
     const keel::f32 curSpdDisp = keel::clamp(DisplaySpeed(opts.speedKmh, opts.speedUnit), 0.0f, maxSpdDisp);
     const keel::f32 spdNorm = keel::clamp(curSpdDisp / maxSpdDisp, 0.0f, 1.0f);
     const keel::f32 needleDeg = kStartDeg + spdNorm * kSweepDeg;
-
-    // Background track arc & glowing active speed arc
     const keel::f32 arcR = radius * 0.86f;
-    DrawCircularArc(canvas, center, arcR, kStartDeg, kStartDeg + kSweepDeg, Color(30, 41, 59, 165), 5.0f * s, 44);
+    const keel::f32 botArcR = radius * 0.76f;
+
+    const keel::i32 majorStep = (opts.speedUnit == SpeedUnit::Mph) ? 20 : 30;
+    const keel::i32 minorStep = (opts.speedUnit == SpeedUnit::Mph) ? 5 : 10;
+    const keel::i32 maxTick = keel::round_i32(maxSpdDisp);
+    const keel::i32 litTickStep = keel::clamp(
+        keel::floor_i32((curSpdDisp + 0.5f) / keel::as<keel::f32>(minorStep)),
+        -1,
+        maxTick / minorStep + 1
+    );
+    const keel::f32 effScale = EffectiveCanvasScale(canvas);
+    const Color prefill = (binnacleBg.a == 255u) ? binnacleBg : Color::Transparent();
+    const keel::u64 staticKey = keel::hash_args(widgetKey, 0x5350445354415431ULL);
+    const keel::u64 staticHash = keel::hash_args(
+        keel::as<keel::u8>(opts.driveTheme),
+        keel::as<keel::u8>(opts.speedUnit),
+        keel::round_i32(maxSpdDisp * 10.0f),
+        litTickStep,
+        keel::round_i32(dialBox.w * effScale),
+        keel::round_i32(dialBox.h * effScale),
+        prefill
+    );
+
+    DrawOrBakeCachedLayer(canvas, staticKey, staticHash, dialBox, prefill, [&](ICanvas& c, Rect localBox) noexcept {
+        const Vec2 lc = localBox.Center();
+        const keel::f32 lr = keel::min(localBox.w, localBox.h) * 0.47f;
+        const keel::f32 lArcR = lr * 0.86f;
+        const keel::f32 lBotArcR = lr * 0.76f;
+        DrawCircleRing(c, lc, lr, pal.dialBg, pal.dialRim, 2.0f * s);
+        DrawCircleRing(c, lc, lr * 0.93f, pal.dialInnerBg, pal.cardBorder, 1.0f * s);
+        DrawCircularArc(c, lc, lArcR, kStartDeg, kStartDeg + kSweepDeg, Color(30, 41, 59, 165), 5.0f * s, 44);
+        DrawCircularArc(c, lc, lBotArcR, 122.0f, 58.0f, Color(30, 41, 59, 170), 4.0f * s, 20);
+
+        const keel::i32 litMaxVal = litTickStep * minorStep;
+        for (keel::i32 v = 0; v <= maxTick; v += minorStep) {
+            const keel::f32 frac = keel::as<keel::f32>(v) / maxSpdDisp;
+            if (frac > 1.001f) break;
+            const keel::f32 deg = kStartDeg + frac * kSweepDeg;
+            const keel::f32 rad = keel::deg_to_rad(deg);
+            const bool isMajor = (v % majorStep == 0);
+            const keel::f32 rOuter = lr * 0.89f;
+            const keel::f32 rInner = lr * (isMajor ? 0.78f : 0.835f);
+
+            const Vec2 p0{lc.x + keel::cos(rad) * rInner, lc.y + keel::sin(rad) * rInner};
+            const Vec2 p1{lc.x + keel::cos(rad) * rOuter, lc.y + keel::sin(rad) * rOuter};
+            const bool isLit = (v <= litMaxVal);
+            const Color tickCol = isLit
+                ? (isMajor ? pal.textBright : pal.primaryAccent)
+                : (isMajor ? pal.tickMajor : pal.tickMinor);
+            c.DrawLine(p0, p1, tickCol, (isMajor ? 2.0f : 1.0f) * s);
+
+            if (isMajor && lr >= 68.0f) {
+                const keel::f32 labelR = lr * 0.65f;
+                const Vec2 lp{lc.x + keel::cos(rad) * labelR, lc.y + keel::sin(rad) * labelR};
+                char buf[16]{};
+                const Rect lblBox(lp.x - 16.0f * s, lp.y - 8.0f * s, 32.0f * s, 16.0f * s);
+                c.DrawTextBox(keel::format_buf(buf, "%d", v), lblBox, keel::clamp(lr * 0.095f, 8.5f * s, 12.5f * s),
+                              isLit ? pal.textBright : pal.textSecondary, 0.5f, 0.5f);
+            }
+        }
+    });
+
+    // Dynamic active speed arc
     if (spdNorm > 0.004f) {
         DrawCircularArc(canvas, center, arcR, kStartDeg, needleDeg, pal.primaryAccent.WithAlpha(90), 8.5f * s, 36);
         DrawCircularArc(canvas, center, arcR, kStartDeg, needleDeg, pal.primaryAccent, 4.2f * s, 36);
@@ -449,37 +589,6 @@ void RenderSpeedometerDial(
             center.y + keel::sin(keel::deg_to_rad(cruiseDeg + 3.2f)) * (arcR + 6.0f * s)
         };
         canvas.DrawTriangle(bugTip, bugL, bugR, pal.ecoGreen);
-    }
-
-    // Major & Minor Speed Ticks + Numeric Labels
-    const keel::i32 majorStep = (opts.speedUnit == SpeedUnit::Mph) ? 20 : 30;
-    const keel::i32 minorStep = (opts.speedUnit == SpeedUnit::Mph) ? 5 : 10;
-    const keel::i32 maxTick = keel::round_i32(maxSpdDisp);
-
-    for (keel::i32 v = 0; v <= maxTick; v += minorStep) {
-        const keel::f32 frac = keel::as<keel::f32>(v) / maxSpdDisp;
-        if (frac > 1.001f) break;
-        const keel::f32 deg = kStartDeg + frac * kSweepDeg;
-        const keel::f32 rad = keel::deg_to_rad(deg);
-        const bool isMajor = (v % majorStep == 0);
-        const keel::f32 rOuter = radius * 0.89f;
-        const keel::f32 rInner = radius * (isMajor ? 0.78f : 0.835f);
-
-        const Vec2 p0{center.x + keel::cos(rad) * rInner, center.y + keel::sin(rad) * rInner};
-        const Vec2 p1{center.x + keel::cos(rad) * rOuter, center.y + keel::sin(rad) * rOuter};
-        const Color tickCol = (keel::as<keel::f32>(v) <= curSpdDisp + 0.5f)
-            ? (isMajor ? pal.textBright : pal.primaryAccent)
-            : (isMajor ? pal.tickMajor : pal.tickMinor);
-        canvas.DrawLine(p0, p1, tickCol, (isMajor ? 2.0f : 1.0f) * s);
-
-        if (isMajor && radius >= 68.0f) {
-            const keel::f32 labelR = radius * 0.65f;
-            const Vec2 lp{center.x + keel::cos(rad) * labelR, center.y + keel::sin(rad) * labelR};
-            char buf[16]{};
-            const Rect lblBox(lp.x - 16.0f * s, lp.y - 8.0f * s, 32.0f * s, 16.0f * s);
-            canvas.DrawTextBox(keel::format_buf(buf, "%d", v), lblBox, keel::clamp(radius * 0.095f, 8.5f * s, 12.5f * s),
-                               (keel::as<keel::f32>(v) <= curSpdDisp + 0.5f) ? pal.textBright : pal.textSecondary, 0.5f, 0.5f);
-        }
     }
 
     // Needle + Center Hub
@@ -511,8 +620,6 @@ void RenderSpeedometerDial(
     // Bottom Opening (55 deg .. 125 deg): Fuel / SoC Bar & Range Readout
     const keel::f32 fuelNorm = keel::clamp(opts.fuelOrSocPct * 0.01f, 0.0f, 1.0f);
     const Color fuelCol = (fuelNorm < 0.15f) ? pal.dangerRed : ((opts.powertrain == PowertrainMode::ElectricDualMotor) ? pal.ecoGreen : pal.secondaryAccent);
-    const keel::f32 botArcR = radius * 0.76f;
-    DrawCircularArc(canvas, center, botArcR, 122.0f, 58.0f, Color(30, 41, 59, 170), 4.0f * s, 20);
     if (fuelNorm > 0.01f) {
         DrawCircularArc(canvas, center, botArcR, 122.0f, 122.0f - fuelNorm * 64.0f, fuelCol, 4.2f * s, 20);
     }
@@ -546,81 +653,133 @@ void RenderTachOrPowerDial(
     const CarClusterViewOptions& opts,
     const ClusterPalette& pal,
     bool showSpeedInsideCenter,
-    keel::f32 s
+    keel::f32 s,
+    keel::u64 widgetKey,
+    Color binnacleBg
 ) noexcept {
     const Vec2 center = dialBox.Center();
     const keel::f32 radius = keel::min(dialBox.w, dialBox.h) * 0.47f;
     if (radius < 45.0f) return;
 
-    DrawCircleRing(canvas, center, radius, pal.dialBg, pal.dialRim, 2.0f * s);
-    DrawCircleRing(canvas, center, radius * 0.93f, pal.dialInnerBg, pal.cardBorder, 1.0f * s);
-
     constexpr keel::f32 kStartDeg = 135.0f;
     constexpr keel::f32 kSweepDeg = 270.0f;
     const keel::f32 arcR = radius * 0.86f;
+    const keel::f32 botArcR = radius * 0.76f;
+    const keel::f32 maxRpm = keel::max(6000.0f, opts.maxRpm);
+    const keel::f32 redlineRpm = keel::clamp(opts.redlineRpm, 4500.0f, maxRpm);
+
+    const keel::f32 effScale = EffectiveCanvasScale(canvas);
+    const Color prefill = (binnacleBg.a == 255u) ? binnacleBg : Color::Transparent();
+    const keel::u64 staticKey = keel::hash_args(widgetKey, 0x5441434853544154ULL);
+    const keel::u64 staticHash = keel::hash_args(
+        keel::as<keel::u8>(opts.driveTheme),
+        keel::as<keel::u8>(opts.powertrain),
+        keel::round_i32(maxRpm),
+        keel::round_i32(redlineRpm),
+        keel::round_i32(dialBox.w * effScale),
+        keel::round_i32(dialBox.h * effScale),
+        prefill
+    );
+
+    DrawOrBakeCachedLayer(canvas, staticKey, staticHash, dialBox, prefill, [&](ICanvas& c, Rect localBox) noexcept {
+        const Vec2 lc = localBox.Center();
+        const keel::f32 lr = keel::min(localBox.w, localBox.h) * 0.47f;
+        const keel::f32 lArcR = lr * 0.86f;
+        const keel::f32 lBotArcR = lr * 0.76f;
+        DrawCircleRing(c, lc, lr, pal.dialBg, pal.dialRim, 2.0f * s);
+        DrawCircleRing(c, lc, lr * 0.93f, pal.dialInnerBg, pal.cardBorder, 1.0f * s);
+        DrawCircularArc(c, lc, lBotArcR, 122.0f, 58.0f, Color(30, 41, 59, 170), 4.0f * s, 20);
+
+        if (opts.powertrain == PowertrainMode::IceTurbo) {
+            const keel::f32 redlineNorm = redlineRpm / maxRpm;
+            const keel::f32 redlineStartDeg = kStartDeg + redlineNorm * kSweepDeg;
+            DrawCircularArc(c, lc, lArcR, kStartDeg, redlineStartDeg, Color(30, 41, 59, 165), 5.0f * s, 36);
+            DrawCircularArc(c, lc, lArcR, redlineStartDeg, kStartDeg + kSweepDeg, pal.dangerRed.WithAlpha(115), 5.5f * s, 16);
+
+            const keel::i32 maxK = keel::ceil_i32(maxRpm / 1000.0f);
+            const keel::i32 totalSubTicks = maxK * 5;
+            for (keel::i32 t = 0; t <= totalSubTicks; ++t) {
+                const keel::f32 rpmVal = keel::as<keel::f32>(t) * 200.0f;
+                if (rpmVal > maxRpm + 10.0f) break;
+                const keel::f32 frac = rpmVal / maxRpm;
+                const keel::f32 deg = kStartDeg + frac * kSweepDeg;
+                const keel::f32 rad = keel::deg_to_rad(deg);
+                const bool isMajor = (t % 5 == 0);
+                const bool inRed = (rpmVal >= redlineRpm - 10.0f);
+
+                const keel::f32 rOuter = lr * 0.89f;
+                const keel::f32 rInner = lr * (isMajor ? 0.78f : 0.835f);
+                const Vec2 p0{lc.x + keel::cos(rad) * rInner, lc.y + keel::sin(rad) * rInner};
+                const Vec2 p1{lc.x + keel::cos(rad) * rOuter, lc.y + keel::sin(rad) * rOuter};
+                const Color tickCol = inRed ? pal.dangerRed : (isMajor ? pal.tickMajor : pal.tickMinor);
+                c.DrawLine(p0, p1, tickCol, (isMajor ? 2.2f : 1.0f) * s);
+
+                if (isMajor && lr >= 68.0f) {
+                    const keel::f32 labelR = lr * 0.65f;
+                    const Vec2 lp{lc.x + keel::cos(rad) * labelR, lc.y + keel::sin(rad) * labelR};
+                    char buf[8]{};
+                    c.DrawTextBox(
+                        keel::format_buf(buf, "%d", t / 5),
+                        Rect(lp.x - 12.0f * s, lp.y - 8.0f * s, 24.0f * s, 16.0f * s),
+                        keel::clamp(lr * 0.105f, 9.0f * s, 13.5f * s),
+                        inRed ? pal.dangerRed : pal.textBright,
+                        0.5f,
+                        0.5f
+                    );
+                }
+            }
+        } else {
+            constexpr keel::f32 kZeroDeg = kStartDeg + 67.5f;
+            DrawCircularArc(c, lc, lArcR, kStartDeg, kZeroDeg, pal.ecoGreen.WithAlpha(75), 5.0f * s, 16);
+            DrawCircularArc(c, lc, lArcR, kZeroDeg, kStartDeg + kSweepDeg, Color(30, 41, 59, 165), 5.0f * s, 32);
+
+            struct EvTick { keel::f32 frac; const char* label; Color col; };
+            const EvTick kEvTicks[] = {
+                {0.00f, "-30",  pal.ecoGreen},
+                {0.25f, "0",    pal.textBright},
+                {0.4375f, "25", pal.textSecondary},
+                {0.625f, "50",  pal.textSecondary},
+                {0.8125f, "75", pal.textSecondary},
+                {1.00f, "100",  pal.dangerRed}
+            };
+            for (const auto& et : kEvTicks) {
+                const keel::f32 deg = kStartDeg + et.frac * kSweepDeg;
+                const keel::f32 rad = keel::deg_to_rad(deg);
+                const Vec2 p0{lc.x + keel::cos(rad) * (lr * 0.78f), lc.y + keel::sin(rad) * (lr * 0.78f)};
+                const Vec2 p1{lc.x + keel::cos(rad) * (lr * 0.89f), lc.y + keel::sin(rad) * (lr * 0.89f)};
+                c.DrawLine(p0, p1, et.col, 2.0f * s);
+                if (lr >= 68.0f) {
+                    const keel::f32 labelR = lr * 0.64f;
+                    const Vec2 lp{lc.x + keel::cos(rad) * labelR, lc.y + keel::sin(rad) * labelR};
+                    c.DrawTextBox(
+                        et.label,
+                        Rect(lp.x - 16.0f * s, lp.y - 8.0f * s, 32.0f * s, 16.0f * s),
+                        keel::clamp(lr * 0.092f, 8.5f * s, 11.5f * s),
+                        et.col,
+                        0.5f,
+                        0.5f
+                    );
+                }
+            }
+        }
+    });
 
     keel::f32 needleDeg = kStartDeg;
     Color activeArcCol = pal.primaryAccent;
 
     if (opts.powertrain == PowertrainMode::IceTurbo) {
-        const keel::f32 maxRpm = keel::max(6000.0f, opts.maxRpm);
-        const keel::f32 redlineRpm = keel::clamp(opts.redlineRpm, 4500.0f, maxRpm);
         const keel::f32 curRpm = keel::clamp(opts.rpm, 0.0f, maxRpm);
         const keel::f32 rpmNorm = curRpm / maxRpm;
-        const keel::f32 redlineNorm = redlineRpm / maxRpm;
         needleDeg = kStartDeg + rpmNorm * kSweepDeg;
-        const keel::f32 redlineStartDeg = kStartDeg + redlineNorm * kSweepDeg;
-
-        // Track & Redline arc
-        DrawCircularArc(canvas, center, arcR, kStartDeg, redlineStartDeg, Color(30, 41, 59, 165), 5.0f * s, 36);
-        DrawCircularArc(canvas, center, arcR, redlineStartDeg, kStartDeg + kSweepDeg, pal.dangerRed.WithAlpha(115), 5.5f * s, 16);
 
         activeArcCol = (curRpm >= redlineRpm) ? pal.dangerRed : pal.primaryAccent;
         if (rpmNorm > 0.004f) {
             DrawCircularArc(canvas, center, arcR, kStartDeg, needleDeg, activeArcCol.WithAlpha(90), 8.5f * s, 36);
             DrawCircularArc(canvas, center, arcR, kStartDeg, needleDeg, activeArcCol, 4.2f * s, 36);
         }
-
-        // Ticks: 0..8 (or 9) x1000 RPM
-        const keel::i32 maxK = keel::ceil_i32(maxRpm / 1000.0f);
-        const keel::i32 totalSubTicks = maxK * 5;
-        for (keel::i32 t = 0; t <= totalSubTicks; ++t) {
-            const keel::f32 rpmVal = keel::as<keel::f32>(t) * 200.0f;
-            if (rpmVal > maxRpm + 10.0f) break;
-            const keel::f32 frac = rpmVal / maxRpm;
-            const keel::f32 deg = kStartDeg + frac * kSweepDeg;
-            const keel::f32 rad = keel::deg_to_rad(deg);
-            const bool isMajor = (t % 5 == 0);
-            const bool inRed = (rpmVal >= redlineRpm - 10.0f);
-
-            const keel::f32 rOuter = radius * 0.89f;
-            const keel::f32 rInner = radius * (isMajor ? 0.78f : 0.835f);
-            const Vec2 p0{center.x + keel::cos(rad) * rInner, center.y + keel::sin(rad) * rInner};
-            const Vec2 p1{center.x + keel::cos(rad) * rOuter, center.y + keel::sin(rad) * rOuter};
-            const Color tickCol = inRed ? pal.dangerRed : (isMajor ? pal.tickMajor : pal.tickMinor);
-            canvas.DrawLine(p0, p1, tickCol, (isMajor ? 2.2f : 1.0f) * s);
-
-            if (isMajor && radius >= 68.0f) {
-                const keel::f32 labelR = radius * 0.65f;
-                const Vec2 lp{center.x + keel::cos(rad) * labelR, center.y + keel::sin(rad) * labelR};
-                char buf[8]{};
-                canvas.DrawTextBox(
-                    keel::format_buf(buf, "%d", t / 5),
-                    Rect(lp.x - 12.0f * s, lp.y - 8.0f * s, 24.0f * s, 16.0f * s),
-                    keel::clamp(radius * 0.105f, 9.0f * s, 13.5f * s),
-                    inRed ? pal.dangerRed : pal.textBright,
-                    0.5f,
-                    0.5f
-                );
-            }
-        }
     } else {
         // Electric Dual-Motor Power / Regen Gauge (-150 kW Regen .. 0 .. +450 kW Power)
-        // Zero at 202.5 deg (25% of 270 deg sweep)
         constexpr keel::f32 kZeroDeg = kStartDeg + 67.5f; // 202.5 deg
-        DrawCircularArc(canvas, center, arcR, kStartDeg, kZeroDeg, pal.ecoGreen.WithAlpha(75), 5.0f * s, 16);
-        DrawCircularArc(canvas, center, arcR, kZeroDeg, kStartDeg + kSweepDeg, Color(30, 41, 59, 165), 5.0f * s, 32);
-
         const keel::f32 kw = keel::clamp(opts.evPowerKw, -150.0f, 450.0f);
         if (kw >= 0.0f) {
             const keel::f32 pNorm = kw / 450.0f;
@@ -637,36 +796,6 @@ void RenderTachOrPowerDial(
             if (rNorm > 0.005f) {
                 DrawCircularArc(canvas, center, arcR, needleDeg, kZeroDeg, pal.ecoGreen.WithAlpha(90), 8.5f * s, 16);
                 DrawCircularArc(canvas, center, arcR, needleDeg, kZeroDeg, pal.ecoGreen, 4.2f * s, 16);
-            }
-        }
-
-        // EV scale labels: CHG, 0, 25, 50, 75, 100 % POWER
-        struct EvTick { keel::f32 frac; const char* label; Color col; };
-        const EvTick kEvTicks[] = {
-            {0.00f, "-30",  pal.ecoGreen},
-            {0.25f, "0",    pal.textBright},
-            {0.4375f, "25", pal.textSecondary},
-            {0.625f, "50",  pal.textSecondary},
-            {0.8125f, "75", pal.textSecondary},
-            {1.00f, "100",  pal.dangerRed}
-        };
-        for (const auto& et : kEvTicks) {
-            const keel::f32 deg = kStartDeg + et.frac * kSweepDeg;
-            const keel::f32 rad = keel::deg_to_rad(deg);
-            const Vec2 p0{center.x + keel::cos(rad) * (radius * 0.78f), center.y + keel::sin(rad) * (radius * 0.78f)};
-            const Vec2 p1{center.x + keel::cos(rad) * (radius * 0.89f), center.y + keel::sin(rad) * (radius * 0.89f)};
-            canvas.DrawLine(p0, p1, et.col, 2.0f * s);
-            if (radius >= 68.0f) {
-                const keel::f32 labelR = radius * 0.64f;
-                const Vec2 lp{center.x + keel::cos(rad) * labelR, center.y + keel::sin(rad) * labelR};
-                canvas.DrawTextBox(
-                    et.label,
-                    Rect(lp.x - 16.0f * s, lp.y - 8.0f * s, 32.0f * s, 16.0f * s),
-                    keel::clamp(radius * 0.092f, 8.5f * s, 11.5f * s),
-                    et.col,
-                    0.5f,
-                    0.5f
-                );
             }
         }
     }
@@ -738,8 +867,6 @@ void RenderTachOrPowerDial(
     const keel::f32 tempC = opts.coolantOrBattTempC;
     const keel::f32 tempNorm = keel::clamp((tempC - 40.0f) / 90.0f, 0.0f, 1.0f);
     const Color tempCol = (tempC > 112.0f) ? pal.dangerRed : pal.secondaryAccent;
-    const keel::f32 botArcR = radius * 0.76f;
-    DrawCircularArc(canvas, center, botArcR, 122.0f, 58.0f, Color(30, 41, 59, 170), 4.0f * s, 20);
     if (tempNorm > 0.01f) {
         DrawCircularArc(canvas, center, botArcR, 122.0f, 122.0f - tempNorm * 64.0f, tempCol, 4.2f * s, 20);
     }
@@ -1388,18 +1515,51 @@ void RenderCarClusterViewNode(const Node* node, ICanvas& canvas, const UiTheme& 
         topY += 12.0f * s;
     }
 
-    // 2. Top ISO Telltale Bar
+    const keel::u64 widgetKey = node->id.value;
+    const keel::f32 effScale = EffectiveCanvasScale(canvas);
+    const Color layerPrefill = (binnacleBg.a == 255u) ? binnacleBg : Color::Transparent();
+
+    // 2. Top ISO Telltale Bar (cached static strip)
     if (opts.showTelltaleBar && (botY - topY) > 140.0f) {
         const Rect ttRect(ctrlRect.x + 8.0f * s, topY, ctrlRect.w - 16.0f * s, 22.0f * s);
-        RenderTelltaleBar(canvas, ttRect, opts, pal, s);
+        const keel::u64 ttKey = keel::hash_args(widgetKey, 0x54454C4C54414C45ULL);
+        const keel::u64 ttHash = keel::hash_args(
+            keel::as<keel::u8>(opts.driveTheme),
+            keel::as<keel::u8>(opts.powertrain),
+            keel::as<keel::u8>(opts.gearSelector == GearSelector::Park),
+            ComputeClusterTelltaleMask(opts),
+            keel::round_i32(ttRect.w * effScale),
+            keel::round_i32(ttRect.h * effScale),
+            layerPrefill
+        );
+        DrawOrBakeCachedLayer(canvas, ttKey, ttHash, ttRect, layerPrefill, [&](ICanvas& c, Rect localR) noexcept {
+            RenderTelltaleBar(c, localR, opts, pal, s);
+        });
         topY += 26.0f * s;
     }
 
-    // 3. Bottom PRNDSM & Trip Bar
+    // 3. Bottom PRNDSM & Trip Bar (cached static strip)
     if (opts.showBottomTripBar && (botY - topY) > 140.0f) {
         const keel::f32 barH = 24.0f * s;
         const Rect tripRect(ctrlRect.x + 10.0f * s, botY - barH, ctrlRect.w - 20.0f * s, barH);
-        RenderBottomTripBar(canvas, tripRect, opts, pal, s);
+        const keel::u64 tripKey = keel::hash_args(widgetKey, 0x5452495042415231ULL);
+        const keel::u64 tripHash = keel::hash_args(
+            keel::as<keel::u8>(opts.driveTheme),
+            keel::as<keel::u8>(opts.speedUnit),
+            keel::as<keel::u8>(opts.powertrain),
+            keel::as<keel::u8>(opts.gearSelector),
+            keel::clamp(opts.currentGear, 1, 8),
+            keel::round_i32(DisplayDistance(keel::as<keel::f32>(opts.odometerKm), opts.speedUnit)),
+            keel::round_i32(DisplayDistance(opts.tripDistanceKm, opts.speedUnit) * 10.0f),
+            keel::round_i32(opts.avgConsumption * 10.0f),
+            keel::round_i32(DisplayTemp(opts.outsideTempC, opts.speedUnit) * 10.0f),
+            keel::round_i32(tripRect.w * effScale),
+            keel::round_i32(tripRect.h * effScale),
+            layerPrefill
+        );
+        DrawOrBakeCachedLayer(canvas, tripKey, tripHash, tripRect, layerPrefill, [&](ICanvas& c, Rect localR) noexcept {
+            RenderBottomTripBar(c, localR, opts, pal, s);
+        });
         botY -= (barH + 6.0f * s);
     }
 
@@ -1410,18 +1570,18 @@ void RenderCarClusterViewNode(const Node* node, ICanvas& canvas, const UiTheme& 
     ResolveClusterStageRects(ctrlRect, opts, s, leftGaugeRect, centerMfdRect, rightGaugeRect);
 
     if (opts.layoutMode == ClusterLayoutMode::DualDial) {
-        RenderSpeedometerDial(canvas, leftGaugeRect, opts, pal, s);
+        RenderSpeedometerDial(canvas, leftGaugeRect, opts, pal, s, widgetKey, binnacleBg);
         RenderCenterMfd(canvas, centerMfdRect, opts, pal, payload->roadPhase, s);
-        RenderTachOrPowerDial(canvas, rightGaugeRect, opts, pal, false, s);
+        RenderTachOrPowerDial(canvas, rightGaugeRect, opts, pal, false, s, widgetKey, binnacleBg);
     } else if (opts.layoutMode == ClusterLayoutMode::TrackCentral) {
         RenderTrackLeftWing(canvas, leftGaugeRect, opts, pal, s);
-        RenderTachOrPowerDial(canvas, centerMfdRect, opts, pal, true, s);
+        RenderTachOrPowerDial(canvas, centerMfdRect, opts, pal, true, s, widgetKey, binnacleBg);
         RenderCenterMfd(canvas, rightGaugeRect, opts, pal, payload->roadPhase, s);
     } else {
         // ModernWide: Left Speedometer + Wide Center MFD + Right Power/Tach
-        RenderSpeedometerDial(canvas, leftGaugeRect, opts, pal, s);
+        RenderSpeedometerDial(canvas, leftGaugeRect, opts, pal, s, widgetKey, binnacleBg);
         RenderCenterMfd(canvas, centerMfdRect, opts, pal, payload->roadPhase, s);
-        RenderTachOrPowerDial(canvas, rightGaugeRect, opts, pal, false, s);
+        RenderTachOrPowerDial(canvas, rightGaugeRect, opts, pal, false, s, widgetKey, binnacleBg);
     }
 
     // 5. Optional Interactive Mouse Drive Reticle Overlay

@@ -3,6 +3,7 @@
 #include "guikit/context.hpp"
 #include "guikit/engine/control.hpp"
 #include "guikit/engine/node.hpp"
+#include "guikit/graphics/draw_list.hpp"
 #include "keel/core.h"
 #include "keel/format.h"
 #include "keel/math.h"
@@ -400,6 +401,225 @@ void DrawPitchLadder(
     }
 }
 
+template <typename Fn>
+void DrawOrBakeCachedLayer(
+    ICanvas& canvas,
+    keel::u64 layerKey,
+    keel::u64 stateHash,
+    Rect destRect,
+    Color opaquePrefill,
+    Fn&& drawLocalFn
+) noexcept {
+    if (destRect.w < 8.0f || destRect.h < 8.0f) {
+        drawLocalFn(canvas, destRect);
+        return;
+    }
+    IRetainedLayerCanvas* retained = canvas.QueryRetainedLayerCanvas();
+    if (retained != nullptr) {
+        const auto pt = canvas.GetPixelTransform();
+        const keel::f32 effScale = keel::max(0.25f, (pt.scale > 0.0f) ? pt.scale : canvas.GetScale());
+        const keel::i32 x0Px = keel::round_i32(destRect.x * effScale);
+        const keel::i32 y0Px = keel::round_i32(destRect.y * effScale);
+        const keel::i32 x1Px = keel::round_i32(destRect.Right() * effScale);
+        const keel::i32 y1Px = keel::round_i32(destRect.Bottom() * effScale);
+        const keel::u32 wPx = keel::as<keel::u32>(keel::max(1, x1Px - x0Px));
+        const keel::u32 hPx = keel::as<keel::u32>(keel::max(1, y1Px - y0Px));
+        const Vec2 snappedSizeDp{
+            (keel::as<keel::f32>(wPx) - 1e-3f) / effScale,
+            (keel::as<keel::f32>(hPx) - 1e-3f) / effScale
+        };
+        const Rect snappedDest(
+            keel::as<keel::f32>(x0Px) / effScale,
+            keel::as<keel::f32>(y0Px) / effScale,
+            snappedSizeDp.x,
+            snappedSizeDp.y
+        );
+        const keel::u64 snappedHash = keel::hash_args(stateHash, wPx, hPx);
+        if (retained->DrawCachedLayer(layerKey, snappedHash, snappedDest)) {
+            return;
+        }
+        thread_local DrawList s_bakeList;
+        s_bakeList.Reset();
+        DrawListRecorder rec(s_bakeList, &canvas);
+        rec.Begin(wPx, hPx, effScale);
+        const Rect localRect(0.0f, 0.0f, snappedSizeDp.x, snappedSizeDp.y);
+        if (opaquePrefill.a == 255u) {
+            rec.DrawRect(localRect, opaquePrefill);
+        }
+        drawLocalFn(rec, localRect);
+        rec.End();
+        if (!rec.HadPartialFlush() &&
+            retained->BakeCachedLayer(layerKey, snappedHash, snappedSizeDp, s_bakeList) &&
+            retained->DrawCachedLayer(layerKey, snappedHash, snappedDest)) {
+            return;
+        }
+    }
+    drawLocalFn(canvas, destRect);
+}
+
+[[nodiscard]] keel::f32 EffectiveCanvasScale(const ICanvas& canvas) noexcept {
+    const auto pt = canvas.GetPixelTransform();
+    return keel::max(0.25f, (pt.scale > 0.0f) ? pt.scale : canvas.GetScale());
+}
+
+void DrawBankScaleStatic(
+    ICanvas& canvas,
+    Vec2 center,
+    keel::f32 radius,
+    const AttitudePalette& pal
+) noexcept {
+    const keel::f32 arcR = radius * 0.85f;
+    constexpr keel::i32 kArcSegments = 36;
+    Vec2 prev{
+        center.x + keel::sin(keel::deg_to_rad(-60.0f)) * arcR,
+        center.y - keel::cos(keel::deg_to_rad(-60.0f)) * arcR
+    };
+    for (keel::i32 i = 1; i <= kArcSegments; ++i) {
+        const keel::f32 deg = -60.0f + (keel::as<keel::f32>(i) / kArcSegments) * 120.0f;
+        const keel::f32 rad = keel::deg_to_rad(deg);
+        const Vec2 curr{
+            center.x + keel::sin(rad) * arcR,
+            center.y - keel::cos(rad) * arcR
+        };
+        canvas.DrawLine(prev, curr, pal.bankScale, 1.5f);
+        prev = curr;
+    }
+
+    constexpr keel::StaticArray<keel::i32, 10> kTicks = {-60, -45, -30, -20, -10, 10, 20, 30, 45, 60};
+    for (keel::i32 tDeg : kTicks) {
+        const keel::f32 rad = keel::deg_to_rad(keel::as<keel::f32>(tDeg));
+        const keel::f32 s = keel::sin(rad);
+        const keel::f32 c = keel::cos(rad);
+        const bool isMajor = (keel::abs(tDeg) == 30 || keel::abs(tDeg) == 60);
+        const bool isFortyFive = (keel::abs(tDeg) == 45);
+        const keel::f32 tickLen = isMajor ? (radius * 0.068f) : (radius * 0.038f);
+        const Vec2 p0{center.x + s * arcR, center.y - c * arcR};
+        const Vec2 p1{center.x + s * (arcR + tickLen), center.y - c * (arcR + tickLen)};
+        if (isFortyFive) {
+            const Vec2 ortho{c, s};
+            const keel::f32 halfW = radius * 0.018f;
+            canvas.DrawTriangle(p0, {p1.x - ortho.x * halfW, p1.y - ortho.y * halfW},
+                                {p1.x + ortho.x * halfW, p1.y + ortho.y * halfW}, pal.bankScale);
+        } else {
+            canvas.DrawLine(p0, p1, pal.bankScale, isMajor ? 2.0f : 1.4f);
+        }
+    }
+
+    const keel::f32 triH = radius * 0.052f;
+    const keel::f32 triW = radius * 0.032f;
+    canvas.DrawTriangle(
+        {center.x, center.y - arcR},
+        {center.x - triW, center.y - arcR - triH},
+        {center.x + triW, center.y - arcR - triH},
+        pal.aircraftFill,
+        pal.aircraftStroke,
+        1.0f
+    );
+}
+
+void DrawBankScaleDynamic(
+    ICanvas& canvas,
+    Vec2 center,
+    keel::f32 radius,
+    keel::f32 rollDeg,
+    keel::f32 slipSkid,
+    HorizonReferenceMode refMode,
+    const AttitudePalette& pal
+) noexcept {
+    const keel::f32 arcR = radius * 0.85f;
+    const keel::f32 triH = radius * 0.052f;
+    const keel::f32 triW = radius * 0.032f;
+    const keel::f32 pointerAngleDeg = (refMode == HorizonReferenceMode::WesternMovingHorizon) ? -rollDeg : rollDeg;
+    const keel::f32 pRad = keel::deg_to_rad(pointerAngleDeg);
+    const Vec2 radialUp{keel::sin(pRad), -keel::cos(pRad)};
+    const Vec2 tangent{keel::cos(pRad), keel::sin(pRad)};
+
+    const keel::f32 pTipR = arcR - 2.0f;
+    const keel::f32 pBaseR = pTipR - triH;
+    const Vec2 pApex{center.x + radialUp.x * pTipR, center.y + radialUp.y * pTipR};
+    const Vec2 pBaseL{
+        center.x + radialUp.x * pBaseR - tangent.x * triW,
+        center.y + radialUp.y * pBaseR - tangent.y * triW
+    };
+    const Vec2 pBaseR_pt{
+        center.x + radialUp.x * pBaseR + tangent.x * triW,
+        center.y + radialUp.y * pBaseR + tangent.y * triW
+    };
+    const Color ptrColor = (keel::abs(rollDeg) > 45.0f) ? pal.amberWarn : pal.bankScale;
+    canvas.DrawTriangle(pApex, pBaseL, pBaseR_pt, ptrColor, pal.aircraftStroke, 1.0f);
+
+    const keel::f32 slipPx = keel::clamp(slipSkid, -1.0f, 1.0f) * (triW * 2.4f);
+    const keel::f32 trapTopR = pBaseR - 2.5f;
+    const keel::f32 trapBotR = trapTopR - radius * 0.024f;
+    const keel::f32 topW = triW * 0.88f;
+    const keel::f32 botW = triW * 1.08f;
+
+    const Vec2 t0{
+        center.x + radialUp.x * trapTopR + tangent.x * (slipPx - topW),
+        center.y + radialUp.y * trapTopR + tangent.y * (slipPx - topW)
+    };
+    const Vec2 t1{
+        center.x + radialUp.x * trapTopR + tangent.x * (slipPx + topW),
+        center.y + radialUp.y * trapTopR + tangent.y * (slipPx + topW)
+    };
+    const Vec2 t2{
+        center.x + radialUp.x * trapBotR + tangent.x * (slipPx + botW),
+        center.y + radialUp.y * trapBotR + tangent.y * (slipPx + botW)
+    };
+    const Vec2 t3{
+        center.x + radialUp.x * trapBotR + tangent.x * (slipPx - botW),
+        center.y + radialUp.y * trapBotR + tangent.y * (slipPx - botW)
+    };
+    DrawQuadFilled(canvas, t0, t1, t2, t3, ptrColor, pal.aircraftStroke, 1.0f);
+}
+
+void DrawIlsDeviationScalesStatic(
+    ICanvas& canvas,
+    Rect adiRect,
+    const AttitudePalette& pal
+) noexcept {
+    const Vec2 c = adiRect.Center();
+    const keel::f32 locY = adiRect.Bottom() - 12.0f;
+    const keel::f32 locHalfW = keel::min(88.0f, adiRect.w * 0.34f);
+    const Rect locBar(c.x - locHalfW - 8.0f, locY - 7.0f, (locHalfW + 8.0f) * 2.0f, 14.0f);
+    canvas.DrawRoundRect(locBar, 4.0f, Color(9, 13, 24, 195), pal.tapeBorder, 1.0f);
+    canvas.DrawLine({c.x, locY - 5.0f}, {c.x, locY + 5.0f}, pal.fmaWhite, 1.6f);
+    for (keel::i32 dot = -2; dot <= 2; ++dot) {
+        if (dot == 0) continue;
+        const keel::f32 dx = (keel::as<keel::f32>(dot) / 2.0f) * locHalfW;
+        DrawCircleOutline(canvas, {c.x + dx, locY}, 2.4f, pal.tapeTick, 1.2f, 12);
+    }
+
+    const keel::f32 gsX = adiRect.Right() - 12.0f;
+    const keel::f32 gsHalfH = keel::min(88.0f, adiRect.h * 0.34f);
+    const Rect gsBar(gsX - 7.0f, c.y - gsHalfH - 8.0f, 14.0f, (gsHalfH + 8.0f) * 2.0f);
+    canvas.DrawRoundRect(gsBar, 4.0f, Color(9, 13, 24, 195), pal.tapeBorder, 1.0f);
+    canvas.DrawLine({gsX - 5.0f, c.y}, {gsX + 5.0f, c.y}, pal.fmaWhite, 1.6f);
+    for (keel::i32 dot = -2; dot <= 2; ++dot) {
+        if (dot == 0) continue;
+        const keel::f32 dy = (keel::as<keel::f32>(dot) / 2.0f) * gsHalfH;
+        DrawCircleOutline(canvas, {gsX, c.y + dy}, 2.4f, pal.tapeTick, 1.2f, 12);
+    }
+}
+
+void DrawIlsDeviationDiamondsDynamic(
+    ICanvas& canvas,
+    Rect adiRect,
+    const AttitudeViewOptions& opts,
+    const AttitudePalette& pal
+) noexcept {
+    const Vec2 c = adiRect.Center();
+    const keel::f32 locY = adiRect.Bottom() - 12.0f;
+    const keel::f32 locHalfW = keel::min(88.0f, adiRect.w * 0.34f);
+    const keel::f32 locX = c.x + (keel::clamp(opts.locDeviationDots, -2.2f, 2.2f) / 2.0f) * locHalfW;
+    DrawQuadFilled(canvas, {locX, locY - 5.0f}, {locX + 5.5f, locY}, {locX, locY + 5.0f}, {locX - 5.5f, locY}, pal.ilsMagenta);
+
+    const keel::f32 gsX = adiRect.Right() - 12.0f;
+    const keel::f32 gsHalfH = keel::min(88.0f, adiRect.h * 0.34f);
+    const keel::f32 gsY = c.y - (keel::clamp(opts.gsDeviationDots, -2.2f, 2.2f) / 2.0f) * gsHalfH;
+    DrawQuadFilled(canvas, {gsX, gsY - 5.5f}, {gsX + 5.0f, gsY}, {gsX, gsY + 5.5f}, {gsX - 5.0f, gsY}, pal.ilsMagenta);
+}
+
 /// Draws the upper Bank Scale Arc (10, 20, 30, 45, 60 deg), rotating Roll Pointer, and Slip/Skid Inclinometer.
 void DrawBankScale(
     ICanvas& canvas,
@@ -683,7 +903,9 @@ void DrawAirspeedTape(
     ICanvas& canvas,
     Rect tapeRect,
     const AttitudeViewOptions& opts,
-    const AttitudePalette& pal
+    const AttitudePalette& pal,
+    keel::u64 widgetKey,
+    Color opaquePrefill
 ) noexcept {
     if (tapeRect.w < 24.0f || tapeRect.h < 60.0f) return;
 
@@ -692,12 +914,24 @@ void DrawAirspeedTape(
     const Rect bodyRect(tapeRect.x, tapeRect.y + headerH, tapeRect.w, keel::max(30.0f, tapeRect.h - headerH - footerH));
     const keel::f32 midY = bodyRect.y + bodyRect.h * 0.5f;
     const keel::f32 pxPerKnot = bodyRect.h / 90.0f; // 90 knots visible span (+-45 kt)
+    const keel::f32 effScale = EffectiveCanvasScale(canvas);
 
-    // Top selected airspeed bug readout box
+    // Top selected airspeed bug readout box (cached)
     const Rect topBox(tapeRect.x, tapeRect.y, tapeRect.w, headerH - 2.0f);
-    canvas.DrawRoundRect(topBox, 3.0f, Color(9, 13, 24, 235), pal.tapeBorder, 1.0f);
-    char bugBuf[24];
-    canvas.DrawTextBox(keel::format_buf(bugBuf, "%03.0f", keel::max(0.0f, opts.targetAirspeedBug)), topBox, 11.5f, pal.bugCyan, 0.5f, 0.5f);
+    const keel::i32 iasBugInt = keel::round_i32(keel::max(0.0f, opts.targetAirspeedBug));
+    DrawOrBakeCachedLayer(
+        canvas,
+        keel::hash_args(widgetKey, 0x5046445F49415354ULL),
+        keel::hash_args(keel::as<keel::u8>(opts.colorScheme), keel::as<keel::u8>(opts.displayMode), iasBugInt,
+                        keel::round_i32(topBox.w * effScale), keel::round_i32(topBox.h * effScale), opaquePrefill),
+        topBox,
+        opaquePrefill,
+        [&](ICanvas& c, Rect lr) noexcept {
+            c.DrawRoundRect(lr, 3.0f, Color(9, 13, 24, 235), pal.tapeBorder, 1.0f);
+            char bugBuf[24];
+            c.DrawTextBox(keel::format_buf(bugBuf, "%03d", iasBugInt), lr, 11.5f, pal.bugCyan, 0.5f, 0.5f);
+        }
+    );
 
     // Main scrolling tape body
     canvas.DrawRoundRect(bodyRect, 2.0f, pal.tapeBg, pal.tapeBorder, 1.0f);
@@ -777,17 +1011,21 @@ void DrawAirspeedTape(
 
     canvas.PopClip();
 
-    // Bottom Mach Number Box
+    // Bottom Mach Number Box (cached)
     const Rect botBox(tapeRect.x, bodyRect.Bottom() + 2.0f, tapeRect.w, footerH - 2.0f);
-    canvas.DrawRoundRect(botBox, 3.0f, Color(9, 13, 24, 235), pal.tapeBorder, 1.0f);
-    char machBuf[24];
-    canvas.DrawTextBox(
-        keel::format_buf(machBuf, "M .%03d", keel::clamp(keel::round_i32(opts.machNumber * 1000.0f), 0, 999)),
+    const keel::i32 machMilli = keel::clamp(keel::round_i32(opts.machNumber * 1000.0f), 0, 999);
+    DrawOrBakeCachedLayer(
+        canvas,
+        keel::hash_args(widgetKey, 0x5046445F4D414348ULL),
+        keel::hash_args(keel::as<keel::u8>(opts.colorScheme), keel::as<keel::u8>(opts.displayMode), machMilli,
+                        keel::round_i32(botBox.w * effScale), keel::round_i32(botBox.h * effScale), opaquePrefill),
         botBox,
-        10.5f,
-        pal.fmaGreen,
-        0.5f,
-        0.5f
+        opaquePrefill,
+        [&](ICanvas& c, Rect lr) noexcept {
+            c.DrawRoundRect(lr, 3.0f, Color(9, 13, 24, 235), pal.tapeBorder, 1.0f);
+            char machBuf[24];
+            c.DrawTextBox(keel::format_buf(machBuf, "M .%03d", machMilli), lr, 10.5f, pal.fmaGreen, 0.5f, 0.5f);
+        }
     );
 }
 
@@ -796,7 +1034,9 @@ void DrawAltitudeAndVsiTape(
     ICanvas& canvas,
     Rect altGroupRect,
     const AttitudeViewOptions& opts,
-    const AttitudePalette& pal
+    const AttitudePalette& pal,
+    keel::u64 widgetKey,
+    Color opaquePrefill
 ) noexcept {
     if (altGroupRect.w < 32.0f || altGroupRect.h < 60.0f) return;
 
@@ -804,16 +1044,28 @@ void DrawAltitudeAndVsiTape(
     const keel::f32 altW = keel::max(28.0f, altGroupRect.w - vsiW - 3.0f);
     const keel::f32 headerH = 22.0f;
     const keel::f32 footerH = 22.0f;
+    const keel::f32 effScale = EffectiveCanvasScale(canvas);
 
     const Rect altBody(altGroupRect.x, altGroupRect.y + headerH, altW, keel::max(30.0f, altGroupRect.h - headerH - footerH));
     const keel::f32 midY = altBody.y + altBody.h * 0.5f;
     const keel::f32 pxPerFoot = altBody.h / 900.0f; // +-450 ft visible span
 
-    // 1. Top Selected Altitude Bug Readout Box
+    // 1. Top Selected Altitude Bug Readout Box (cached)
     const Rect topBox(altGroupRect.x, altGroupRect.y, altGroupRect.w, headerH - 2.0f);
-    canvas.DrawRoundRect(topBox, 3.0f, Color(9, 13, 24, 235), pal.tapeBorder, 1.0f);
-    char altBugBuf[24];
-    canvas.DrawTextBox(keel::format_buf(altBugBuf, "%05.0f", opts.targetAltitudeBug), topBox, 11.5f, pal.bugCyan, 0.5f, 0.5f);
+    const keel::i32 altBugInt = keel::round_i32(opts.targetAltitudeBug);
+    DrawOrBakeCachedLayer(
+        canvas,
+        keel::hash_args(widgetKey, 0x5046445F414C5454ULL),
+        keel::hash_args(keel::as<keel::u8>(opts.colorScheme), keel::as<keel::u8>(opts.displayMode), altBugInt,
+                        keel::round_i32(topBox.w * effScale), keel::round_i32(topBox.h * effScale), opaquePrefill),
+        topBox,
+        opaquePrefill,
+        [&](ICanvas& c, Rect lr) noexcept {
+            c.DrawRoundRect(lr, 3.0f, Color(9, 13, 24, 235), pal.tapeBorder, 1.0f);
+            char altBugBuf[24];
+            c.DrawTextBox(keel::format_buf(altBugBuf, "%05d", altBugInt), lr, 11.5f, pal.bugCyan, 0.5f, 0.5f);
+        }
+    );
 
     // 2. Main Scrolling Altitude Tape
     canvas.DrawRoundRect(altBody, 2.0f, pal.tapeBg, pal.tapeBorder, 1.0f);
@@ -872,16 +1124,12 @@ void DrawAltitudeAndVsiTape(
 
     canvas.PopClip();
 
-    // 3. Vertical Speed Indicator (VSI) Column on the right
+    // 3. Vertical Speed Indicator (VSI) Column on the right (cached static scale)
     const Rect vsiRect(altBody.Right() + 3.0f, altBody.y + 12.0f, vsiW, keel::max(24.0f, altBody.h - 24.0f));
-    canvas.DrawRoundRect(vsiRect, 2.0f, pal.tapeBg, pal.tapeBorder, 1.0f);
-    canvas.PushClip(vsiRect);
-
     const keel::f32 vsiMidY = vsiRect.y + vsiRect.h * 0.5f;
     const keel::f32 vsiHalfH = (vsiRect.h * 0.5f) - 8.0f;
 
-    // Piecewise non-linear VSI mapping (-4000 .. +4000 fpm)
-    auto fpmToY = [&](keel::f32 fpm) noexcept -> keel::f32 {
+    auto fpmToYOffset = [&](keel::f32 fpm, keel::f32 halfH) noexcept -> keel::f32 {
         const keel::f32 clamped = keel::clamp(fpm, -4000.0f, 4000.0f);
         const keel::f32 sign = (clamped >= 0.0f) ? 1.0f : -1.0f;
         const keel::f32 a = keel::abs(clamped);
@@ -893,33 +1141,59 @@ void DrawAltitudeAndVsiTape(
         } else {
             norm = 0.75f + ((a - 2000.0f) / 2000.0f) * 0.25f;
         }
-        return vsiMidY - sign * norm * vsiHalfH;
+        return -sign * norm * halfH;
     };
 
-    constexpr keel::StaticArray<keel::i32, 7> kVsiMarks = {-4000, -2000, -1000, 0, 1000, 2000, 4000};
-    for (keel::i32 fpm : kVsiMarks) {
-        const keel::f32 y = fpmToY(keel::as<keel::f32>(fpm));
-        const bool isZero = (fpm == 0);
-        canvas.DrawLine({vsiRect.x, y}, {vsiRect.x + (isZero ? 8.0f : 5.0f), y}, pal.tapeTick, isZero ? 1.6f : 1.1f);
-        if (fpm != 0) {
-            char vBuf[8];
-            canvas.DrawText(keel::format_buf(vBuf, "%d", keel::abs(fpm) / 1000), {vsiRect.x + 6.5f, y - 5.5f}, 9.0f, pal.tapeTick);
+    DrawOrBakeCachedLayer(
+        canvas,
+        keel::hash_args(widgetKey, 0x5046445F56534931ULL),
+        keel::hash_args(keel::as<keel::u8>(opts.colorScheme), keel::as<keel::u8>(opts.displayMode),
+                        keel::round_i32(vsiRect.w * effScale), keel::round_i32(vsiRect.h * effScale), opaquePrefill),
+        vsiRect,
+        opaquePrefill,
+        [&](ICanvas& c, Rect lr) noexcept {
+            c.DrawRoundRect(lr, 2.0f, pal.tapeBg, pal.tapeBorder, 1.0f);
+            c.PushClip(lr);
+            const keel::f32 lm = lr.y + lr.h * 0.5f;
+            const keel::f32 lh = (lr.h * 0.5f) - 8.0f;
+            constexpr keel::StaticArray<keel::i32, 7> kVsiMarks = {-4000, -2000, -1000, 0, 1000, 2000, 4000};
+            for (keel::i32 fpm : kVsiMarks) {
+                const keel::f32 y = lm + fpmToYOffset(keel::as<keel::f32>(fpm), lh);
+                const bool isZero = (fpm == 0);
+                c.DrawLine({lr.x, y}, {lr.x + (isZero ? 8.0f : 5.0f), y}, pal.tapeTick, isZero ? 1.6f : 1.1f);
+                if (fpm != 0) {
+                    char vBuf[8];
+                    c.DrawText(keel::format_buf(vBuf, "%d", keel::abs(fpm) / 1000), {lr.x + 6.5f, y - 5.5f}, 9.0f, pal.tapeTick);
+                }
+            }
+            c.PopClip();
         }
-    }
+    );
 
-    // VSI Needle from right edge to current vertical speed Y
-    const keel::f32 needleY = fpmToY(opts.verticalSpeedFpm);
+    canvas.PushClip(vsiRect);
+    const keel::f32 needleY = vsiMidY + fpmToYOffset(opts.verticalSpeedFpm, vsiHalfH);
     canvas.DrawLine({vsiRect.Right() - 2.0f, vsiMidY}, {vsiRect.x + 2.0f, needleY}, pal.fmaGreen, 2.2f);
     canvas.PopClip();
 
-    // 4. Bottom Barometric Setting Box (29.92 IN or STD)
+    // 4. Bottom Barometric Setting Box (29.92 IN or STD, cached)
     const Rect botBox(altGroupRect.x, altBody.Bottom() + 2.0f, altGroupRect.w, footerH - 2.0f);
-    canvas.DrawRoundRect(botBox, 3.0f, Color(9, 13, 24, 235), pal.tapeBorder, 1.0f);
-    char baroBuf[24];
-    const keel::StringRef baroRef = opts.baroStd
-        ? keel::StringRef("STD BARO")
-        : keel::format_buf(baroBuf, "%.2f IN", opts.baroSettingInHg);
-    canvas.DrawTextBox(baroRef, botBox, 10.5f, pal.bugCyan, 0.5f, 0.5f);
+    const keel::i32 baroCenti = keel::round_i32(opts.baroSettingInHg * 100.0f);
+    DrawOrBakeCachedLayer(
+        canvas,
+        keel::hash_args(widgetKey, 0x5046445F4241524FULL),
+        keel::hash_args(keel::as<keel::u8>(opts.colorScheme), keel::as<keel::u8>(opts.displayMode), opts.baroStd, baroCenti,
+                        keel::round_i32(botBox.w * effScale), keel::round_i32(botBox.h * effScale), opaquePrefill),
+        botBox,
+        opaquePrefill,
+        [&](ICanvas& c, Rect lr) noexcept {
+            c.DrawRoundRect(lr, 3.0f, Color(9, 13, 24, 235), pal.tapeBorder, 1.0f);
+            char baroBuf[24];
+            const keel::StringRef baroRef = opts.baroStd
+                ? keel::StringRef("STD BARO")
+                : keel::format_buf(baroBuf, "%.2f IN", opts.baroSettingInHg);
+            c.DrawTextBox(baroRef, lr, 10.5f, pal.bugCyan, 0.5f, 0.5f);
+        }
+    );
 }
 
 /// Draws the bottom magnetic compass Heading Tape and Selected Heading Bug.
@@ -1240,8 +1514,13 @@ void RenderAttitudeViewNode(const Node* node, ICanvas& canvas, const UiTheme& th
         canvas.PopClip();
     }
 
+    const keel::u64 widgetKey = node->id.value;
+    const keel::f32 effScale = EffectiveCanvasScale(canvas);
+    const Color opaquePrefill = (!lay.isHud && bgConsole.a == 255u) ? bgConsole : Color::Transparent();
+    const bool useStaticAdiOverlay = (opts.referenceMode == HorizonReferenceMode::WesternMovingHorizon);
+
     // 3. Upper Bank Scale Arc, Roll Pointer & Slip/Skid Ball
-    if (opts.showBankScale) {
+    if (opts.showBankScale && !useStaticAdiOverlay) {
         DrawBankScale(canvas, adiCenter, adiRadius, opts.rollDeg, opts.slipSkid, opts.referenceMode, pal);
     }
 
@@ -1274,34 +1553,90 @@ void RenderAttitudeViewNode(const Node* node, ICanvas& canvas, const UiTheme& th
     }
     canvas.PopClip();
 
-    // 8. Outer ADI Bezel Frame (Circular ring in Circular mode, Rounded dome frame in RoundedDome mode)
-    if (lay.isCircular) {
-        DrawCircleOutline(canvas, adiCenter, adiRadius, pal.bezelRing, 4.0f, 64);
-        DrawCircleOutline(canvas, adiCenter, adiRadius + 1.5f, pal.bezelHighlight, 1.2f, 64);
-    } else if (!lay.isFullBleed) {
-        const keel::f32 domeRadius = adiRect.w * 0.22f;
-        canvas.DrawRoundRect(adiRect, domeRadius, Color::Transparent(), pal.bezelHighlight, 1.5f);
-    }
-
-    // 9. ILS Localizer & Glideslope Deviation Diamonds
-    if (opts.showIlsDiamonds && !lay.isCompact) {
-        DrawIlsDeviationScales(canvas, adiRect, opts, pal);
+    // 8 & 9. Outer ADI Bezel + Fixed Bank Scale + Static ILS Deviation Tracks (cached transparent overlay in Western mode)
+    if (useStaticAdiOverlay) {
+        const Rect ovlRect = adiRect.Inset(-8.0f);
+        const keel::u64 ovlHash = keel::hash_args(
+            keel::as<keel::u8>(opts.colorScheme),
+            keel::as<keel::u8>(opts.displayMode),
+            keel::as<keel::u8>(lay.viewportMode),
+            opts.showBankScale,
+            opts.showIlsDiamonds && !lay.isCompact,
+            keel::round_i32(ovlRect.w * effScale),
+            keel::round_i32(ovlRect.h * effScale)
+        );
+        DrawOrBakeCachedLayer(
+            canvas,
+            keel::hash_args(widgetKey, 0x5046445F4F564C31ULL),
+            ovlHash,
+            ovlRect,
+            Color::Transparent(),
+            [&](ICanvas& c, Rect lr) noexcept {
+                const Rect localAdi = lr.Inset(8.0f);
+                const Vec2 lc = localAdi.Center();
+                const keel::f32 localR = localAdi.w * 0.5f;
+                if (opts.showBankScale) {
+                    DrawBankScaleStatic(c, lc, localR, pal);
+                }
+                if (lay.isCircular) {
+                    DrawCircleOutline(c, lc, localR, pal.bezelRing, 4.0f, 64);
+                    DrawCircleOutline(c, lc, localR + 1.5f, pal.bezelHighlight, 1.2f, 64);
+                } else if (!lay.isFullBleed) {
+                    const keel::f32 domeRadius = localAdi.w * 0.22f;
+                    c.DrawRoundRect(localAdi, domeRadius, Color::Transparent(), pal.bezelHighlight, 1.5f);
+                }
+                if (opts.showIlsDiamonds && !lay.isCompact) {
+                    DrawIlsDeviationScalesStatic(c, localAdi, pal);
+                }
+            }
+        );
+        if (opts.showBankScale) {
+            DrawBankScaleDynamic(canvas, adiCenter, adiRadius, opts.rollDeg, opts.slipSkid, opts.referenceMode, pal);
+        }
+        if (opts.showIlsDiamonds && !lay.isCompact) {
+            DrawIlsDeviationDiamondsDynamic(canvas, adiRect, opts, pal);
+        }
+    } else {
+        if (lay.isCircular) {
+            DrawCircleOutline(canvas, adiCenter, adiRadius, pal.bezelRing, 4.0f, 64);
+            DrawCircleOutline(canvas, adiCenter, adiRadius + 1.5f, pal.bezelHighlight, 1.2f, 64);
+        } else if (!lay.isFullBleed) {
+            const keel::f32 domeRadius = adiRect.w * 0.22f;
+            canvas.DrawRoundRect(adiRect, domeRadius, Color::Transparent(), pal.bezelHighlight, 1.5f);
+        }
+        if (opts.showIlsDiamonds && !lay.isCompact) {
+            DrawIlsDeviationScales(canvas, adiRect, opts, pal);
+        }
     }
 
     // 10. Top FMA Strip, Left Airspeed Tape, Right Altitude/VSI Tape, Bottom Heading Tape
     if (lay.fmaH > 0.0f) {
         const Rect fmaRect(r.x + lay.pad, r.y + lay.pad, r.w - lay.pad * 2.0f, lay.fmaH);
-        DrawFmaBar(canvas, fmaRect, opts, pal);
+        const bool altHold = (keel::abs(opts.altitudeFeet - opts.targetAltitudeBug) < 80.0f);
+        const bool locStar = (opts.showIlsDiamonds && keel::abs(opts.locDeviationDots) < 1.5f);
+        const bool fdActive = (opts.flightDirectorStyle != FlightDirectorStyle::Off);
+        DrawOrBakeCachedLayer(
+            canvas,
+            keel::hash_args(widgetKey, 0x5046445F464D4131ULL),
+            keel::hash_args(keel::as<keel::u8>(opts.colorScheme), keel::as<keel::u8>(opts.displayMode),
+                            altHold, locStar, fdActive,
+                            keel::round_i32(fmaRect.w * effScale), keel::round_i32(fmaRect.h * effScale), opaquePrefill),
+            fmaRect,
+            opaquePrefill,
+            [&](ICanvas& c, Rect lr) noexcept {
+                DrawFmaBar(c, lr, opts, pal);
+            }
+        );
     }
 
     if (lay.leftTapeW > 0.0f) {
         const Rect iasRect(r.x + lay.pad, lay.availCenterRect.y, lay.leftTapeW, lay.availCenterRect.h);
-        DrawAirspeedTape(canvas, iasRect, opts, pal);
+        DrawAirspeedTape(canvas, iasRect, opts, pal, widgetKey, opaquePrefill);
     }
 
     if (lay.rightTapeW > 0.0f) {
         const Rect altRect(r.Right() - lay.pad - lay.rightTapeW, lay.availCenterRect.y, lay.rightTapeW, lay.availCenterRect.h);
-        DrawAltitudeAndVsiTape(canvas, altRect, opts, pal);
+        DrawAltitudeAndVsiTape(canvas, altRect, opts, pal, widgetKey, opaquePrefill);
     }
 
     if (lay.hdgH > 0.0f) {
