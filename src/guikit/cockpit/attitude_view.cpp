@@ -1751,11 +1751,7 @@ AttitudeViewResponse AttitudeView::Run(
         state.fovPitchDeg = keel::clamp(opts.fieldOfViewPitchDeg, 25.0f, 90.0f);
         state.initialized = true;
     }
-    if (opts.fovPitchDegPtr) {
-        state.fovPitchDeg = keel::clamp(*opts.fovPitchDegPtr, 25.0f, 90.0f);
-    } else {
-        state.fovPitchDeg = keel::clamp(opts.fieldOfViewPitchDeg, 25.0f, 90.0f);
-    }
+    state.fovPitchDeg = keel::clamp(opts.fovPitchDegBinding.value_or(opts.fieldOfViewPitchDeg), 25.0f, 90.0f);
 
     // Resolve ADI sub-rectangle for accurate mouse-to-attitude mapping
     const AttitudeLayout lay = ComputeAttitudeLayout(activeRect, opts);
@@ -1774,9 +1770,7 @@ AttitudeViewResponse AttitudeView::Run(
         const Vec2 wheel = ctx.GetMouseWheel();
         if (keel::abs(wheel.y) > 0.01f) {
             state.fovPitchDeg = keel::clamp(state.fovPitchDeg - wheel.y * 4.0f, 25.0f, 90.0f);
-            if (opts.fovPitchDegPtr) {
-                *opts.fovPitchDegPtr = state.fovPitchDeg;
-            }
+            opts.fovPitchDegBinding.set(state.fovPitchDeg);
             ctx.ConsumeMouseWheel();
             ctx.RequestRepaint(2);
             resp.changed = true;

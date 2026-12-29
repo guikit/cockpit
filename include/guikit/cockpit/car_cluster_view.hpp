@@ -9,6 +9,7 @@
 #include "guikit/style/ui_text.hpp"
 #include "keel/core.h"
 #include "keel/optional.h"
+#include "keel/sink.h"
 #include "keel/static_array.h"
 
 namespace guikit {
@@ -133,8 +134,8 @@ struct CarClusterViewOptions {
     CarTelltaleFlags telltales{};
 
     // --- Optional Two-Way Bindings ---
-    keel::i32* manualGearPtr{nullptr};        ///< Optional binding: mouse wheel steps gear 1..8 when hovered
-    ClusterCenterMfd* centerMfdPtr{nullptr}; ///< Optional binding: clicking MFD page dots cycles MFD screen
+    keel::ValueSink<keel::i32> manualGearBinding{};       ///< Optional binding: mouse wheel steps gear 1..8 when hovered
+    keel::ValueSink<ClusterCenterMfd> centerMfdBinding{}; ///< Optional binding: clicking MFD page dots cycles MFD screen
 
     // --- Sizing & Styling ---
     AxisSize width{};                     ///< Horizontal sizing policy (`Auto` -> `Stretch`, `Fit`, or `Fixed(dp)`)

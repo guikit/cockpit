@@ -1637,7 +1637,7 @@ CarClusterViewResponse CarClusterView::Run(
     CarClusterViewResponse resp{};
     static_cast<Response&>(resp) = baseRes;
     resp.layoutMode = opts.layoutMode;
-    resp.activeCenterMfd = opts.centerMfdPtr ? *opts.centerMfdPtr : opts.centerMfd;
+    resp.activeCenterMfd = opts.centerMfdBinding.value_or(opts.centerMfd);
 
     auto& state = ctx.GetOrCreatePersistentState<CarClusterViewState>(id);
     // Advance animated road scroll phase proportionally to vehicle speed
@@ -1683,21 +1683,21 @@ CarClusterViewResponse CarClusterView::Run(
             // Click inside MFD area cycles MFD page if bound
             const Rect mfdHit = (opts.layoutMode == ClusterLayoutMode::TrackCentral) ? resp.rightGaugeRect : resp.centerMfdRect;
             if (baseRes.clicked && mfdHit.Contains(mouse)) {
-                if (opts.centerMfdPtr) {
-                    const keel::i32 nextPage = (keel::as<keel::i32>(*opts.centerMfdPtr) + 1) % 3;
-                    *opts.centerMfdPtr = keel::from_underlying<ClusterCenterMfd>(nextPage);
-                    resp.activeCenterMfd = *opts.centerMfdPtr;
+                if (opts.centerMfdBinding) {
+                    const keel::i32 nextPage = (keel::as<keel::i32>(*opts.centerMfdBinding) + 1) % 3;
+                    opts.centerMfdBinding.set(keel::from_underlying<ClusterCenterMfd>(nextPage));
+                    resp.activeCenterMfd = *opts.centerMfdBinding;
                     resp.changed = true;
                 }
             }
 
             // Mouse wheel shifts manual gear 1..8
             const keel::f32 wheelY = ctx.GetMouseWheel().y;
-            if (keel::abs(wheelY) > 0.01f && opts.manualGearPtr) {
+            if (keel::abs(wheelY) > 0.01f && opts.manualGearBinding) {
                 const keel::i32 step = (wheelY > 0.0f) ? 1 : -1;
-                const keel::i32 newGear = keel::clamp(*opts.manualGearPtr + step, 1, 8);
-                if (newGear != *opts.manualGearPtr) {
-                    *opts.manualGearPtr = newGear;
+                const keel::i32 newGear = keel::clamp(*opts.manualGearBinding + step, 1, 8);
+                if (newGear != *opts.manualGearBinding) {
+                    opts.manualGearBinding.set(newGear);
                     resp.changed = true;
                     ctx.RequestRepaint(2);
                 }
@@ -1714,11 +1714,11 @@ CarClusterViewResponse CarClusterView::Run(
     auto* payload = ctx.AllocPayload<CarClusterViewPayload>();
     payload->opts = opts;
     payload->opts.tooltip = ctx.AllocText(opts.tooltip);
-    if (opts.centerMfdPtr) {
-        payload->opts.centerMfd = *opts.centerMfdPtr;
+    if (opts.centerMfdBinding) {
+        payload->opts.centerMfd = *opts.centerMfdBinding;
     }
-    if (opts.manualGearPtr) {
-        payload->opts.currentGear = *opts.manualGearPtr;
+    if (opts.manualGearBinding) {
+        payload->opts.currentGear = *opts.manualGearBinding;
     }
     payload->resp = resp;
     payload->roadPhase = keel::as<keel::f32>(state.roadScrollPhase);

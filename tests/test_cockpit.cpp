@@ -83,7 +83,7 @@ void TestAttitudeViewWidgetWorkflow() {
                 .gsDeviationDots = -0.4f,
                 .showMouseStickOverlay = true,
                 .fieldOfViewPitchDeg = fovPitch,
-                .fovPitchDegPtr = &fovPitch,
+                .fovPitchDegBinding = fovPitch,
                 .height = SizeMode::Stretch
             });
         }
@@ -178,8 +178,8 @@ void TestCarClusterViewWidgetWorkflow() {
                 .latG = 0.68f,
                 .lonG = 0.42f,
                 .showMouseDriveOverlay = true,
-                .manualGearPtr = &gear,
-                .centerMfdPtr = &centerMfd,
+                .manualGearBinding = gear,
+                .centerMfdBinding = centerMfd,
                 .height = SizeMode::Stretch
             });
         }

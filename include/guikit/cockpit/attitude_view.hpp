@@ -10,6 +10,7 @@
 #include "guikit/style/ui_text.hpp"
 #include "keel/core.h"
 #include "keel/optional.h"
+#include "keel/sink.h"
 
 namespace guikit {
 
@@ -107,7 +108,7 @@ struct AttitudeViewOptions {
     keel::f32 fieldOfViewPitchDeg{50.0f};   ///< Vertical pitch span visible across the ADI diameter (30 .. 90 deg)
 
     // --- Optional Two-Way Bindings ---
-    keel::f32* fovPitchDegPtr{nullptr};     ///< Optional external two-way binding for mouse-wheel pitch FOV zoom
+    keel::ValueSink<keel::f32> fovPitchDegBinding{}; ///< Optional external two-way binding for mouse-wheel pitch FOV zoom
 
     // --- Sizing & Styling ---
     AxisSize width{};                     ///< Horizontal sizing policy (`Auto` -> `Stretch`, `Fit`, or `Fixed(dp)`)
